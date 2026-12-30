@@ -55,12 +55,18 @@ class RealtimeBleStream {
     required this.write,
     required this.crypto,
     this.onDecryptedFrame,
+    this.streamOnly,
     this.onTransferActiveChanged,
   });
 
   final Stream<DecodedPacket> packets;
   final Future<void> Function(List<int> frame) write;
   final DeviceCrypto crypto;
+
+  /// Decided once per file, before opening a local export.
+  final bool Function(int fileId)? streamOnly;
+  bool _streamOnly = false;
+  int? get temporaryFileId => _streamOnly ? _fileId : null;
 
   /// Invoked for each decrypted 160-B Opus frame (realtime ASR hook).
   final void Function(Uint8List frame)? onDecryptedFrame;
@@ -79,6 +85,8 @@ class RealtimeBleStream {
   String? _path;
   int? _fileId;
   int _received = 0;
+  bool background = false;
+  final _progressClock = Stopwatch();
   int? _firstSeq;
   final Set<int> _markSeqs = {};
   bool _decryptOn = false;
@@ -98,7 +106,7 @@ class RealtimeBleStream {
   /// Start (or switch to) streaming [fileId] over BLE with realtimeFlag=1.
   Future<void> startForFile(int fileId) async {
     if (_starting) return;
-    if (_fileId == fileId && _state.active && _sink != null) {
+    if (_fileId == fileId && _state.active && (_streamOnly || _sink != null)) {
       _stopRequested = false;
       _idleFinalizeTimer?.cancel();
       _log('already streaming file $fileId');
@@ -120,7 +128,7 @@ class RealtimeBleStream {
       );
       _log('requested realtime file=$fileId');
       _emit(
-        _state.copyWith(
+        RealtimeStreamState(
           active: true,
           fileId: fileId,
           path: _path,
@@ -141,26 +149,27 @@ class RealtimeBleStream {
 
     _ensurePacketListener();
 
-    if (_fileId == fileId && _sink != null && _path != null) {
-      return;
+    if (_fileId == fileId && (_streamOnly || _sink != null)) return;
+
+    _streamOnly = streamOnly?.call(fileId) ?? false;
+    _received = 0;
+    _progressClock.reset();
+    _progressClock.stop();
+    if (!_streamOnly) {
+      final dir = await _exportDir();
+      final path = p.join(dir.path, '$fileId.opus');
+      final file = File(path);
+      if (await file.exists()) _received = await file.length();
+      _sink = file.openWrite(mode: FileMode.append);
+      _path = path;
     }
-
-    final dir = await _exportDir();
-    final path = p.join(dir.path, '$fileId.opus');
-    final file = File(path);
-    final exists = await file.exists();
-    final offset = exists ? await file.length() : 0;
-
-    _sink = file.openWrite(mode: FileMode.append);
-    _path = path;
     _fileId = fileId;
-    _received = offset;
     _firstSeq = null;
     _markSeqs.clear();
     _decryptOn = false;
     _stopRequested = false;
     _idleFinalizeTimer?.cancel();
-    _log('open $path (append offset=$offset)');
+    _log('open $fileId (streamOnly=$_streamOnly offset=$_received)');
   }
 
   void _ensurePacketListener() {
@@ -184,7 +193,7 @@ class RealtimeBleStream {
       return;
     }
 
-    if (_fileId == null || _sink == null) return;
+    if (_fileId == null || (!_streamOnly && _sink == null)) return;
 
     if (pkt.cmdId == RxCmd.fileHeadId) {
       if (pkt.isRejected) {
@@ -234,6 +243,15 @@ class RealtimeBleStream {
         } else {
           _idleFinalizeTimer?.cancel();
         }
+        // Audio and file writes above run at full speed. Only progress text
+        // needs throttling; starts, first bytes and final states stay immediate.
+        if (Platform.isMacOS) {
+          if (_progressClock.isRunning &&
+              _progressClock.elapsedMilliseconds < (background ? 1000 : 200)) {
+            return;
+          }
+          _progressClock..reset()..start();
+        }
         _emit(
           _state.copyWith(
             active: true,
@@ -256,11 +274,11 @@ class RealtimeBleStream {
   int _writeSlices(Uint8List frame) {
     final sink = _sink;
     final fileId = _fileId;
-    if (sink == null || fileId == null) return 0;
+    if (fileId == null || (!_streamOnly && sink == null)) return 0;
     var written = 0;
     for (final slice in parseAudioSlices(frame)) {
       _firstSeq ??= slice.seq;
-      if (slice.isMark) {
+      if (!_streamOnly && slice.isMark) {
         _markSeqs.add(slice.seq);
       }
       var chunk = slice.data;
@@ -273,7 +291,7 @@ class RealtimeBleStream {
         if (plain == null) continue;
         chunk = plain;
       }
-      sink.add(chunk);
+      sink?.add(chunk);
       written += chunk.length;
       onDecryptedFrame?.call(Uint8List.fromList(chunk));
     }
@@ -282,7 +300,7 @@ class RealtimeBleStream {
 
   /// Call when recording pauses/stops — finalize after a short idle settle.
   void onRecordingStopped({Duration settle = const Duration(seconds: 2)}) {
-    if (!_state.active && _sink == null) return;
+    if (!_state.active && !_streamOnly && _sink == null) return;
     _stopRequested = true;
     _stopSettle = settle;
     _armIdleFinalizeTimer();
@@ -332,6 +350,7 @@ class RealtimeBleStream {
     // Detach synchronously so late BLE slices cannot write to a sink while it
     // is being flushed/closed. The stop timer and file-done packet can race.
     _sink = null;
+    _streamOnly = false;
     _fileId = null;
     _path = null;
     _received = 0;

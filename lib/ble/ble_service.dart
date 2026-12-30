@@ -640,14 +640,16 @@ class BleService {
     _rxBuffer.addAll(data);
     final packets = ProtocolFrame.processBuffer(_rxBuffer);
     for (final p in packets) {
-      if (!hasActiveTransferConsumer &&
+      final audioSlice =
           (p.cmdType == RxCmd.transportType ||
               p.cmdType == RxCmd.transportTypeAlt) &&
-          (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId)) {
+          (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId);
+      if (audioSlice && !hasActiveTransferConsumer) {
         lastStraySliceAt = DateTime.now();
         straySliceCount++;
       }
-      _log('RX $p  ${p.raw.toHex()}');
+      // No hex strings or log-list rebuilds for each live macOS audio packet.
+      if (!audioSlice || !Platform.isMacOS) _log('RX $p  ${p.raw.toHex()}');
       _packetController.add(p);
     }
   }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -22,6 +24,40 @@ class SettingsScreen extends StatelessWidget {
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
           children: [
+            if (Platform.isMacOS) ...[
+              const SectionLabel('Mac 外置麦克风'),
+              _SettingsGroup(
+                child: ListenableBuilder(
+                  listenable: c.microphone,
+                  builder: (context, _) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _SettingsSwitch(
+                        title: '录音豆 → BlackHole 2ch',
+                        subtitle: c.microphone.enabled
+                            ? '${c.microphone.status}\n在通话或听写应用中选择 BlackHole 2ch。'
+                            : c.microphone.status,
+                        value: c.microphone.enabled,
+                        onChanged: c.microphone.setEnabled,
+                      ),
+                      const Divider(height: 20),
+                      _SettingsSwitch(
+                        title: '结束后清理临时录音',
+                        subtitle: '外置麦克风开启时，新录音只用于收音，Mac 不保存或自动转写。停止后会永久删除录音豆上核实过的本次录音，包括用实体按键开始的录音。关闭此项可取消本次清理。',
+                        value: c.microphone.autoDelete,
+                        onChanged: c.microphone.setAutoDelete,
+                      ),
+                      if (c.microphone.cleanupNote.isNotEmpty) ...[
+                        const SizedBox(height: 8),
+                        Text(c.microphone.cleanupNote,
+                            style: const TextStyle(fontSize: 13)),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+            ],
             const SectionLabel('传输'),
             _SettingsGroup(
               key: const ValueKey('settings-transfer-group'),

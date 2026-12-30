@@ -31,6 +31,7 @@ import '../crypto/btsnoop_parser.dart';
 import '../crypto/device_crypto.dart';
 import '../platform/background_playback_service.dart';
 import '../platform/background_sync_service.dart';
+import '../platform/virtual_microphone.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
 import '../protocol/models.dart';
@@ -49,6 +50,8 @@ export 'device_store.dart' show DeviceAuthCredentials;
 export '../crypto/btsnoop_parser.dart' show ExtractedBindingCredentials;
 export 'recording.dart';
 export '../ai/speech_provider.dart';
+
+part 'mic_cleanup.dart';
 
 enum AppPhase { idle, scanning, connecting, ready, busy }
 
@@ -130,6 +133,7 @@ class RecorderController extends ChangeNotifier {
       _ble.connectionState.listen((up) {
         connected = up;
         if (!up) {
+          _cancelMicTake();
           final wifiHandoff = isWifiExportSession || _wifiExportStarting;
           // Ignore transient "not ready" while a connect attempt is still running.
           // Emitting false mid-GATT used to force phase=idle and re-enable multi-tap.
@@ -206,6 +210,7 @@ class RecorderController extends ChangeNotifier {
       write: _ble.writeCommand,
       crypto: _crypto,
       onDecryptedFrame: _onRealtimeOpusFrame,
+      streamOnly: _streamMicOnly,
       onTransferActiveChanged: _onRealtimeConsumerChanged,
     );
     _blePull = BleFilePull(
@@ -249,6 +254,12 @@ class RecorderController extends ChangeNotifier {
         }
       },
     );
+    if (Platform.isMacOS && loadPersistedState) {
+      microphone.addListener(_micStatusChanged);
+      unawaited(microphone.initialize(_menuRecord));
+      addListener(_syncMic);
+      _syncMic();
+    }
     _settingsReady = !loadPersistedState;
     _settingsLoaded = loadPersistedState
         ? _loadPersistedSettings().whenComplete(() => _settingsReady = true)
@@ -496,7 +507,7 @@ class RecorderController extends ChangeNotifier {
     mode: !speechProvider.supportsTranslation
         ? SttDisplayMode.transcription
         : sttMode,
-    enabled: autoTranscribe,
+    enabled: autoTranscribe && !temporaryMicRecording,
     appleReady: appleSpeechReady,
     appleTranslationReady: appleTranslationAvailable,
     sonioxKey: _sonioxStt.apiKey,
@@ -1030,7 +1041,9 @@ class RecorderController extends ChangeNotifier {
     _bindCurrentRecording(fileId: s.fileId, path: s.path);
     if (s.path != null && s.bytesReceived > 0) {
       final path = s.path!;
-      _registerExportedPaths([path]);
+      if (s.fileId == null || !localPathsByFileId.containsKey(s.fileId)) {
+        _registerExportedPaths([path]);
+      }
       // Prefer low-latency PCM stream STT; fall back to rolling Ogg batch.
       if (s.active &&
           _activeAutoTranscribe &&
@@ -1231,6 +1244,9 @@ class RecorderController extends ChangeNotifier {
 
   /// Live BLE Opus frame → PCM16 → provider WS STT (when auto-transcribe on).
   void _onRealtimeOpusFrame(Uint8List frame) {
+    if (microphone.enabled && connected && recording) {
+      unawaited(microphone.feed(frame));
+    }
     if (_activeConfiguration.provider == SttProvider.moss ||
         !_activeAutoTranscribe ||
         !_activeSttConfigured ||
@@ -1829,6 +1845,12 @@ class RecorderController extends ChangeNotifier {
         unawaited(_enqueueMossRecording(previous, previous.path!));
       }
     }
+    // Temporary microphone sessions have no local file or transcript. Avoid
+    // retaining a new history entry on every press throughout the day.
+    if (previous != null && previous.temporary && previous.path == null &&
+        !realtimeState.active) {
+      _recordingSessions.remove(previous.id);
+    }
     final config = _settingsConfiguration;
     _currentSessionId =
         '${DateTime.now().microsecondsSinceEpoch}-${++liveSessionRevision}';
@@ -1836,6 +1858,7 @@ class RecorderController extends ChangeNotifier {
       _currentSessionId!,
       config,
     );
+    _currentRecording?.temporary = temporaryMicRecording;
     _liveConfiguration = config;
     if (appleLanguagePreparationBusy) {
       _fileCancellation = _appleSpeech.cancelFileProcessing();
@@ -2351,6 +2374,43 @@ class RecorderController extends ChangeNotifier {
   final DeviceCrypto _crypto = DeviceCrypto();
   late final WifiExportService _wifi;
   late final RealtimeBleStream _realtime;
+  final microphone = VirtualMicrophone();
+  _MicTake? _micTake;
+  bool get temporaryMicRecording => _micTake != null && recording;
+  bool get currentSessionIsTemporary => _currentRecording?.temporary ?? false;
+  int _completeInventoryRevision = 0;
+
+  bool get _menuReady =>
+      connected && !blocksRecordingControl && !_stoppingRecording &&
+      !isWifiExportSession && !_wifiExportStarting && !isExporting &&
+      (phase == AppPhase.ready || autoTransferActive);
+
+  void _syncMic() {
+    microphone.sync(
+      online: connected,
+      recording: recording,
+      paused: _recordWireStatus == 2,
+      temporary: temporaryMicRecording,
+      ready: _menuReady,
+      canSwitch: _menuReady && bound && phase == AppPhase.ready &&
+          !recording && !isPlaying && _recordWireStatus == 0 &&
+          _micTake == null && !_realtimeActive && !realtimeState.active &&
+          !streamingSttActive && !transcribing && _fileJobKey == null &&
+          !_mossJobs.busy && !bleDownloadActive && _finalizingRecordings.isEmpty &&
+          _wavConversions.isEmpty && _deleteAckCompleter == null,
+    );
+  }
+
+  Future<void> _menuRecord(bool start) async {
+    if (_disposed || !_menuReady || start == recording) return;
+    if (start) {
+      await startRecord();
+    } else {
+      await stopRecord();
+    }
+    if (!_disposed) _syncMic();
+  }
+
   late final BleFilePull _blePull;
   final AudioPlayer _player = AudioPlayer();
   final List<StreamSubscription> _subs = [];
@@ -3165,6 +3225,7 @@ class RecorderController extends ChangeNotifier {
   /// scans filter by the D3200 service UUID (required by CoreBluetooth).
   void setAppInBackground(bool inBackground) {
     _ble.backgroundScan = inBackground;
+    if (Platform.isMacOS) _realtime.background = inBackground;
   }
 
   /// Actively query `01/01` and await the response to detect zombie BLE links
@@ -3519,7 +3580,7 @@ class RecorderController extends ChangeNotifier {
     );
     if (!sent) return false;
     // Optimistic; device will confirm via 0x18/0x82 or 1A06.
-    _applyRecordStatus(1, source: 'app_start');
+    if (!recording) _applyRecordStatus(1, source: 'app_start');
     return true;
   }
 
@@ -3542,6 +3603,7 @@ class RecorderController extends ChangeNotifier {
   final Set<int> _pendingDeleteVerifyIds = {};
 
   void _cancelPendingControlWaiters() {
+    _cancelMicTake();
     _stoppingRecording = false;
     if (_pauseAckCompleter != null && !_pauseAckCompleter!.isCompleted) {
       _pauseAckCompleter!.complete();
@@ -3694,6 +3756,7 @@ class RecorderController extends ChangeNotifier {
     if (recording == active && !retargetFile && status == prevWire) {
       return;
     }
+    _micRecordEvent(status, prevWire, fileId, source);
     recording = active;
     _recordWireStatus = status;
     // Keep DeviceInfoModel bit aligned so later device-info packets don't re-stick UI.
@@ -3842,6 +3905,21 @@ class RecorderController extends ChangeNotifier {
       return;
     }
 
+    // A list response can race the new-file notification. Give the latter
+    // priority, and never open the newest historical file for a temporary take.
+    final take = _micTake;
+    if (take != null) {
+      if (take.notifiedId == null) {
+        take.fallback ??= Timer(const Duration(milliseconds: 900), () {
+          if (_disposed || !identical(take, _micTake) || !recording ||
+              take.notifiedId != null) return;
+          _cancelMicTake();
+          unawaited(_maybeStartAutoRealtime(reason: 'unverified_mic_file'));
+        });
+        return;
+      }
+      if (take.notifiedId != fileId) return;
+    }
     if (realtimeState.active && realtimeState.fileId == fileId) return;
 
     unawaited(() async {
@@ -3883,6 +3961,7 @@ class RecorderController extends ChangeNotifier {
     }
   }
 
+  bool _inventoryValid = false;
   var _fileListPage = 0;
   var _loadingFileListPages = false;
   var _useLegacyFileList = false;
@@ -3953,6 +4032,7 @@ class RecorderController extends ChangeNotifier {
   }
 
   Future<void> listFiles() {
+    _inventoryValid = true;
     _fileListPageTimeout?.cancel();
     _fileListPage = 0;
     _fileListPages.clear();
@@ -4022,6 +4102,7 @@ class RecorderController extends ChangeNotifier {
     }
 
     _loadingFileListPages = false;
+    if (_inventoryValid) _completeInventoryRevision++;
     if (_pendingDeleteVerifyIds.isNotEmpty) {
       final remainingIds = files.map((f) => f.fileId).toSet();
       final stillThere = _pendingDeleteVerifyIds.intersection(remainingIds);
@@ -4058,6 +4139,7 @@ class RecorderController extends ChangeNotifier {
   /// Catch up completed recordings over BLE without interrupting the current
   /// recording/realtime stream. Device and local lists remain newest-first.
   Future<void> _autoTransferMissingFiles() async {
+    if (_micTake != null) return;
     if (_disposed || _autoTransferRunning || !autoRealtime) return;
     if (_loadingFileListPages || downloadingFileId != null) return;
     if (!connected || !_ble.isConnected || files.isEmpty) return;
@@ -4177,6 +4259,7 @@ class RecorderController extends ChangeNotifier {
   }
 
   bool get _shouldYieldAutoTransfer =>
+      _micTake != null ||
       _disposed ||
       _autoTransferYieldRequested ||
       _wifiExportStarting ||
@@ -5479,6 +5562,13 @@ class RecorderController extends ChangeNotifier {
   }
 
   void _onPacket(DecodedPacket p) {
+    // The file puller and live receiver subscribe independently. No controller
+    // state changes for raw audio slices, only for the resulting progress.
+    if (Platform.isMacOS &&
+        (p.cmdType == RxCmd.transportType || p.cmdType == RxCmd.transportTypeAlt) &&
+        (p.cmdId == RxCmd.fileSliceId || p.cmdId == RxCmd.fileSliceMarkId)) {
+      return;
+    }
     // Device info family (type 0x01)
     if (p.cmdType == RxCmd.deviceInfoType) {
       if (p.cmdId == RxCmd.deviceInfoId) {
@@ -5594,6 +5684,9 @@ class RecorderController extends ChangeNotifier {
         p.payload,
         withEndTime: p.cmdType == RxCmd.transportTypeAlt,
       );
+      if (p.payload.length < 2 || list.files.length != list.fileCount) {
+        _inventoryValid = false;
+      }
       _handleFileListPage(list);
     }
 
@@ -5832,6 +5925,8 @@ class RecorderController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _micTake = null;
+    microphone.dispose();
     _cancelPendingControlWaiters();
     _completeFileRefresh();
     _fileJobRevision++;
@@ -5910,6 +6005,7 @@ class _SpeechConfiguration {
 
 class _RecordingSession {
   _RecordingSession(this.id, this.configuration);
+  bool temporary = false;
   final String id;
   final _SpeechConfiguration configuration;
   int? fileId;

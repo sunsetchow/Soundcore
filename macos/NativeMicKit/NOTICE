@@ -1,0 +1,23 @@
+BeanMic
+Copyright 2026 Jiayuan Zhang
+
+This product includes software derived from OpenBeanKit (https://github.com/imraywang/openbean),
+licensed under the Apache License, Version 2.0:
+  Copyright 2026 The openbean authors
+
+Modifications to OpenBeanKit (Sources/OpenBeanKit/):
+  - Binding.swift: added read-only `d3200-auth.json` binding credentials loader and `0B/8B` (plus optional `0B/03`) connection authentication, adapted from verkyyi's contribution in imraywang/openbean#3 (Apache-2.0).
+  - Commands.swift: added `1A/0E` file-list variant, `0B/03` account email frame, and `0B/8B` binding-key authentication frame.
+  - Link.swift: added `retrieveConnected()` to attach to peripherals already connected via macOS Bluetooth.
+  - Models.swift: added `Equatable` conformance to `RecordingFile` and `FileListPage`.
+  - OggOpus.swift: split `opusHead()` concatenation into statements for Swift 6 type-checker compatibility.
+  - Session.swift: added `discardFrames` streaming mode in `TransferState` / `startRealtime` for constant-memory live audio bridging; added optional on-connect `0B/8B` auth, `1B/0E` → `1A/0E` fallback with `0xFF`/`0xFE` refusal handling, and single-byte `1A/07` refusal callback (`onRefused`).
+
+Protocol research acknowledgements:
+  - imraywang/openbean (https://github.com/imraywang/openbean), including binding-key authentication by verkyyi in PR #3 (https://github.com/imraywang/openbean/pull/3)
+  - tacshi/Soundcore (https://github.com/tacshi/Soundcore)
+
+Disclaimer:
+This project is not affiliated with, endorsed by, or sponsored by Anker Innovations or Feishu/Lark.
+"soundcore", "Anker", and "BlackHole" are trademarks of their respective owners and are used here
+only to identify the hardware and virtual audio driver this software works with.

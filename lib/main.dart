@@ -82,6 +82,10 @@ class _SoundcoreManagerAppState extends State<SoundcoreManagerApp>
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached;
     if (inBackground) {
+      if (!_wasInBackground && defaultTargetPlatform == TargetPlatform.macOS) {
+        // Release unused decoded artwork, preserving the mounted UI and edits.
+        PaintingBinding.instance.imageCache.clear();
+      }
       _wasInBackground = true;
     }
     _controller.setAppInBackground(inBackground);

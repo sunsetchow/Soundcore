@@ -91,7 +91,8 @@ class _AppShellState extends State<AppShell> {
     if (newLive || shortcut) {
       _handledLiveRevision = c.liveSessionRevision;
       _handledShortcutRevision = c.shortcutNavigationRevision;
-      if (current != null && (newLive || c.isLiveSession)) {
+      if (current != null && !c.currentSessionIsTemporary &&
+          (newLive || c.isLiveSession)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _openRecording(current);
         });
@@ -256,7 +257,9 @@ class _ActiveRecordingBar extends StatelessWidget {
                 ),
                 label: Align(
                   alignment: Alignment.centerLeft,
-                  child: Text(c.recording ? '录音中 · 打开' : '录音已停止 · 打开'),
+                  child: Text(c.temporaryMicRecording
+                      ? '临时收音中 · 停止后清理'
+                      : c.recording ? '录音中 · 打开' : '录音已停止 · 打开'),
                 ),
               ),
             ),

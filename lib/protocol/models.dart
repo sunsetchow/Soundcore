@@ -89,6 +89,7 @@ class DeviceInfoModel {
     this.wifiFirmware = '',
     this.deviceColor,
     this.recording = false,
+    this.reportedRecordStatus,
     this.rawHex = '',
   });
 
@@ -110,6 +111,9 @@ class DeviceInfoModel {
   final String wifiFirmware;
   final DeviceColor? deviceColor;
   final bool recording;
+  // Only an explicit idle byte may authorize temporary recording cleanup.
+  // A short packet or paused recorder also has recording == false.
+  final int? reportedRecordStatus;
   final String rawHex;
 
   bool get hasIdentity => serialNumber.isNotEmpty || firmwareVersion.isNotEmpty;
@@ -168,6 +172,7 @@ class DeviceInfoModel {
       wifiFirmware: wifiFirmware ?? this.wifiFirmware,
       deviceColor: deviceColor ?? this.deviceColor,
       recording: recording ?? this.recording,
+      reportedRecordStatus: reportedRecordStatus,
       rawHex: rawHex ?? this.rawHex,
     );
   }
@@ -220,7 +225,7 @@ class DeviceInfoModel {
       // Optional trailing fields (color, auto-off, lights, recording, wifi FW…)
       DeviceColor? deviceColor;
       String wifiFw = '';
-      var recording = false;
+      int? recordStatus;
       if (o + 5 + 1 <= raw.length - 1) {
         deviceColor = DeviceColor.fromRaw(u8());
         u8(); // autoPowerOffSwitch
@@ -228,7 +233,7 @@ class DeviceInfoModel {
         u8(); // pickupIndicatorLight
         u8(); // box indicator light
         if (o < raw.length - 1) {
-          recording = u8() == 1;
+          recordStatus = u8();
         }
         if (o + 5 <= raw.length - 1) {
           wifiFw = ascii(take(5));
@@ -249,7 +254,8 @@ class DeviceInfoModel {
         boxFirmware: boxFw,
         wifiFirmware: wifiFw,
         deviceColor: deviceColor,
-        recording: recording,
+        recording: recordStatus == 1,
+        reportedRecordStatus: recordStatus,
         rawHex: hex,
       );
     } catch (_) {

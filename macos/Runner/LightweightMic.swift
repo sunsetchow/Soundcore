@@ -10,15 +10,28 @@ private final class MicDecoder {
   private var decoder: MicrophoneDecoder?
   private(set) var lastSample: TimeInterval?
   private let bridge: AudioBridge
-  init(_ bridge: AudioBridge) { self.bridge = bridge }
+  private let log: MicEventLog
+  private var reportedDecodeError = false
+
+  init(_ bridge: AudioBridge, log: MicEventLog) {
+    self.bridge = bridge
+    self.log = log
+  }
 
   func feed(_ packet: [UInt8]) {
     do {
       if decoder == nil { decoder = try MicrophoneDecoder() }
       guard let pcm = try decoder?.decode(Data(packet)), pcm.frameLength > 0 else { return }
       bridge.feed(pcm)
+      if lastSample == nil { log.write("首帧音频已解码，送入 BlackHole 2ch 输出缓冲区") }
       lastSample = ProcessInfo.processInfo.systemUptime
-    } catch { decoder = nil }
+    } catch {
+      decoder = nil
+      if !reportedDecodeError {
+        reportedDecodeError = true
+        log.write("音频帧解码失败，将重建解码器")
+      }
+    }
   }
 }
 
@@ -41,7 +54,11 @@ final class LightweightMic: NSObject {
   private var started: TimeInterval = 0
   private var busy = false
   private var generation = 0
-  private var note = "正在连接已绑定的录音豆…"
+  private let log = MicEventLog(directory: FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("Logs/Soundcore Manager", isDirectory: true))
+  private var note = "正在连接已绑定的录音豆…" {
+    didSet { if note != oldValue { log.write(note) } }
+  }
   private var battery: Int?
   private var cleanup: Bool { UserDefaults.standard.bool(forKey: "beanMicAutoDelete") }
   private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -64,6 +81,7 @@ final class LightweightMic: NSObject {
     self.target = target
     self.restore = restore
     super.init()
+    log.write("轻量麦克风启动")
     reconnect()
   }
 
@@ -93,18 +111,40 @@ final class LightweightMic: NSObject {
     let retry = add("搜索并重新连接", #selector(reconnectNow), enabled: !busy && !manualSearch)
     retry.keyEquivalent = "r"
     retry.toolTip = "立即查找已绑定的录音豆，跳过自动重连等待"
+    add("查看日志", #selector(openLog)).keyEquivalent = "l"
     _ = add("返回完整版 · 录音与转写", #selector(returnToManager), enabled: !busy && !live)
     _ = add("退出 Soundcore Manager", #selector(quit))
     item.menu = menu
   }
 
+  @objc private func openLog() {
+    log.flush()
+    if !FileManager.default.fileExists(atPath: log.url.path) {
+      log.write("轻量麦克风日志")
+      log.flush()
+    }
+    if !FileManager.default.fileExists(atPath: log.url.path) {
+      let alert = NSAlert()
+      alert.messageText = "无法创建日志文件"
+      alert.informativeText = "请检查磁盘可用空间和应用的写入权限。"
+      alert.runModal()
+    } else if !NSWorkspace.shared.open(log.url) {
+      NSWorkspace.shared.activateFileViewerSelecting([log.url])
+    }
+  }
+
   @objc private func changeCleanup() {
     if cleanup { cleanupID = nil }
     UserDefaults.standard.set(!cleanup, forKey: "beanMicAutoDelete")
+    log.write(cleanup ? "开启临时录音清理" : "关闭临时录音清理")
     render()
   }
 
-  @objc private func quit() { NSApp.terminate(nil) }
+  @objc private func quit() {
+    log.write("退出轻量麦克风")
+    log.flush()
+    NSApp.terminate(nil)
+  }
 
   @objc func returnToManager() {
     guard !busy && liveID == nil else { return }
@@ -124,6 +164,7 @@ final class LightweightMic: NSObject {
       guard prompt.runModal() == .alertFirstButtonReturn, liveID == id,
             serial == take, !busy, !stopped else { return }
     }
+    log.write("用户请求搜索并重新连接")
     reconnect(manual: true)
   }
 
@@ -142,6 +183,8 @@ final class LightweightMic: NSObject {
   }
 
   func stop() {
+    log.write("返回完整版")
+    log.flush()
     stopped = true
     tearDownLink()
     NSStatusBar.system.removeStatusItem(item)
@@ -200,11 +243,13 @@ final class LightweightMic: NSObject {
             Task { @MainActor in
               guard let self, let link, self.generation == token, self.link === link,
                     self.session != nil else { return }
+              self.log.write("蓝牙链路已断开，自动重连")
               self.reconnect()
             }
           }
         }
         do {
+          log.write(scanFirst ? "尝试连接，优先主动扫描" : "尝试连接，优先系统缓存")
           try await link.waitPoweredOn()
           try Task.checkCancellation()
           let device = try await findRecorder(on: link, scanFirst: scanFirst)
@@ -213,6 +258,7 @@ final class LightweightMic: NSObject {
           render()
           try await link.connect(device, timeout: scanFirst ? 15 : 6, scanAssist: true)
           try Task.checkCancellation()
+          log.write("蓝牙已连接，正在初始化录音豆")
           _ = await link.waitForWriteLimit(timeout: 2)
           try Task.checkCancellation()
           let s = D3200Session(link: link)
@@ -246,9 +292,11 @@ final class LightweightMic: NSObject {
               }
             }
           }
-          note = "已连接 · 等待收音"
           if let id = activeID {
+            log.write("连接时设备正在录音，接入已有录音")
             begin(id, fresh: false)
+          } else {
+            note = "已连接 · 等待收音"
           }
           render()
           return
@@ -259,6 +307,7 @@ final class LightweightMic: NSObject {
           self.link = nil
           manualSearch = false
           scanFirst.toggle()
+          log.write("连接失败 · \(failureType(error))")
           let reason: String
           switch error {
           case LinkError.bluetooth(let message): reason = message
@@ -274,14 +323,36 @@ final class LightweightMic: NSObject {
     }
   }
 
+  // Never log raw packets, credentials, peripheral IDs or error descriptions.
+  private func failureType(_ error: Error) -> String {
+    switch error {
+    case LinkError.timeout: return "等待设备响应超时"
+    case LinkError.disconnected: return "蓝牙连接断开"
+    case LinkError.bluetooth: return "蓝牙不可用"
+    case LinkError.missing: return "未找到设备或缺少必要信息"
+    default: return "错误码 \((error as NSError).code)"
+    }
+  }
+
   private func event(_ event: DeviceEvent, paused: Bool) {
     guard let s = session else { return }
     switch event {
     case .recordingStarted(let id):
+      log.write("收到设备的新录音通知")
       if liveID != id { begin(id, fresh: true) }
     case .recordingStopped:
       // The two replies to our own pause + stop are handled by toggle().
-      guard !stopping, let id = liveID else { return }
+      guard !stopping else { return }
+      guard let id = liveID else {
+        if busy {
+          take += 1
+          busy = false
+          armed = false
+          note = "启动期间设备已停止或暂停 · 保留设备录音"
+          render()
+        }
+        return
+      }
       if paused {
         endAudio()
         note = "已暂停 · 保留设备录音"
@@ -307,6 +378,7 @@ final class LightweightMic: NSObject {
     let current = liveID
     busy = true
     stopping = current != nil
+    note = stopping ? "正在停止收音…" : "正在启动收音…"
     render()
     Task {
       do {
@@ -315,29 +387,75 @@ final class LightweightMic: NSObject {
           guard session === s, liveID == id else { return }
           let closed = try await s.stopRecording(fileDoneTimeout: 2.5)
           guard session === s, liveID == id else { return }
-          if closed != id { cleanupID = nil }
+          if closed != id {
+            log.write("未能核对结束回执，取消清理")
+            cleanupID = nil
+          }
           finish(id, on: s)
         } else {
-          // Refresh the pre-start inventory for menu-initiated recordings.
-          let inventory = try? await s.listFiles()
-          guard session === s, serial == take, liveID == nil else { return }
-          let info = try await s.deviceInfo()
-          guard session === s, serial == take, liveID == nil else { return }
-          guard info?.recording == false else { reconnect(); return }
-          knownIDs = Set((inventory ?? []).map(\.id))
-          inventoryKnown = inventory != nil
-          armed = inventoryKnown && info?.recordingStatus == 0
-          try await s.startRecording()
-          try await Task.sleep(nanoseconds: 900_000_000)
-          guard session === s, serial == take, busy, !stopping else { return }
-          armed = false
-          reconnect()  // No new-file event. Recheck recording state without arming cleanup.
+          try await startFromMenu(on: s, serial: serial)
         }
       } catch {
         guard session === s, take == serial else { return }
-        reconnect()
+        log.write("收音操作失败 · \(failureType(error))")
+        if stopping || !s.link.sync({ s.link.isConnected }) {
+          reconnect()
+        } else {
+          startUnconfirmed()
+        }
       }
     }
+  }
+
+  private func startUnconfirmed() {
+    armed = false
+    busy = false
+    note = "未确认当前录音 · 请检查录音豆或重试收音"
+    render()
+  }
+
+  private func startFromMenu(on s: D3200Session, serial: Int) async throws {
+    func pending() -> Bool {
+      session === s && take == serial && liveID == nil && busy && !stopping
+    }
+    let inventory = try? await s.listFiles()
+    guard pending() else { return }
+    let info = try await s.deviceInfo()
+    guard pending() else { return }
+    guard let recording = info?.recording else { startUnconfirmed(); return }
+    knownIDs = Set((inventory ?? []).map(\.id))
+    inventoryKnown = inventory != nil
+    armed = inventoryKnown && info?.recordingStatus == 0
+    // A paused or already active take can legitimately use an existing ID.
+    let previous = info?.recordingStatus == 0 ? knownIDs : []
+    if !recording {
+      log.write("请求设备开始录音")
+      do {
+        try await s.startRecording()
+        guard pending() else { return }
+        log.write("设备已回复，等待新录音通知")
+        try await Task.sleep(nanoseconds: 600_000_000)
+      } catch LinkError.timeout(_) {
+        guard pending() else { return }
+        log.write("启动回执超时，查询设备状态")
+      }
+      guard pending() else { return }
+      log.write("未收到新录音通知，保留蓝牙连接并查询录音列表")
+    } else {
+      log.write("设备已经在录音，直接查询当前录音")
+    }
+    // A list lookup alone never authorizes automatic deletion.
+    armed = false
+    note = "正在确认设备上的录音…"
+    render()
+    let id = try await MicStartRecovery.resolve(
+      excluding: previous, pending: pending,
+      isRecording: { try await s.deviceInfo()?.recording },
+      newest: { try await s.listFiles().first?.id })
+    guard pending() else { return }
+    guard let id else { startUnconfirmed(); return }
+    log.write("已通过列表确认录音，沿用当前连接接入实时音频")
+    begin(id, fresh: false)
   }
 
   private func begin(_ id: UInt32, fresh: Bool) {
@@ -353,14 +471,15 @@ final class LightweightMic: NSObject {
     started = now
     liveID = id
     cleanupID = eligible ? id : nil
-    let dec = MicDecoder(bridge)
+    let dec = MicDecoder(bridge, log: log)
     decoder = dec
     do {
       try bridge.ensureRunning()
       stream = try s.startRealtime(fileId: id, discardFrames: true,
-        onRefused: { [weak self] _ in
+        onRefused: { [weak self] code in
           Task { @MainActor in
             guard let self, self.liveID == id, self.take == serial else { return }
+            self.log.write("设备拒绝实时音频，返回码 \(code)，重新连接")
             self.reconnect()
           }
         }, onFrame: { _, frame in dec.feed(frame) })
@@ -369,6 +488,7 @@ final class LightweightMic: NSObject {
       note = "正在等待实时音频"
     } catch {
       cleanupID = nil
+      log.write("启动音频输出失败 · \(failureType(error))")
       note = "无法输出音频 · 请检查 BlackHole 2ch"
     }
     render()
@@ -385,6 +505,7 @@ final class LightweightMic: NSObject {
         }
         let sample = s.link.sync { dec.lastSample }
         if self.stream == nil || self.now - (sample ?? self.started) > 6 {
+          self.log.write(self.stream == nil ? "实时流未建立，重新连接" : "超过 6 秒未解码到音频，重新连接")
           self.reconnect()
           return
         }
@@ -424,14 +545,19 @@ final class LightweightMic: NSObject {
       guard session === s, take == serial, liveID == id else { return }
       let verified = canClean && bridge.isRunning && bridge.consumePulledCount() > 0
       endAudio()
-      stopping = false
+      // Ignore duplicate stop notifications until cleanup has finished.
+      stopping = verified
       armed = inventoryKnown
       busy = verified
       note = verified ? "正在核对临时录音…" : "收音结束 · 设备保留录音"
       render()
       guard verified else { return }
       defer {
-        if session === s && take == serial { busy = false; render() }
+        if session === s && take == serial {
+          stopping = false
+          busy = false
+          render()
+        }
       }
       do {
         try await Task.sleep(nanoseconds: 1_200_000_000)
@@ -446,7 +572,10 @@ final class LightweightMic: NSObject {
           note = "临时录音已清理"
         }
       } catch {
-        if session === s && take == serial { note = "未确认清理结果 · 请检查设备" }
+        if session === s && take == serial {
+          log.write("清理未完成 · \(failureType(error))")
+          note = "未确认清理结果 · 请检查设备"
+        }
       }
     }
   }

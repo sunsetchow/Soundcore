@@ -1,5 +1,6 @@
 import Cocoa
 import FlutterMacOS
+import OpenBeanKit
 
 class MainFlutterWindow: NSWindow {
   private var microphone: VirtualMicrophone?
@@ -15,7 +16,7 @@ class MainFlutterWindow: NSWindow {
     prompt.addButton(withTitle: "切换")
     prompt.addButton(withTitle: "取消")
     guard prompt.runModal() == .alertFirstButtonReturn,
-          microphone?.canLaunchLightMic == true, LightweightMic.boundID != nil else { return }
+          microphone?.canLaunchLightMic == true, LightweightMic.boundRecorder != nil else { return }
     switching = true
     // A cold process releases the Dart heap, graphics context and all plugins.
     // The new process waits for this one to exit before creating its BLE link.
@@ -41,7 +42,7 @@ class MainFlutterWindow: NSWindow {
     }
   }
 
-  private func startLightMic(_ id: UUID) {
+  private func startLightMic(_ recorder: BoundRecorder) {
     NSApp.setActivationPolicy(.accessory)
     orderOut(nil)
     Task { @MainActor [weak self] in
@@ -50,7 +51,7 @@ class MainFlutterWindow: NSWindow {
       for _ in 0..<100 {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
         if !others.contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }) {
-          lightweight = LightweightMic(target: id) { [weak self] in
+          lightweight = LightweightMic(target: recorder) { [weak self] in
             guard let self else { return }
             self.lightweight = nil
             self.startManager()
@@ -96,8 +97,8 @@ class MainFlutterWindow: NSWindow {
     isReleasedWhenClosed = false
     standardWindowButton(.closeButton)?.toolTip = "收起到菜单栏，继续后台运行"
     if UserDefaults.standard.bool(forKey: lightPreference) || CommandLine.arguments.contains("--light-mic"),
-       !NSEvent.modifierFlags.contains(.option), let id = LightweightMic.boundID {
-      startLightMic(id)
+       !NSEvent.modifierFlags.contains(.option), let recorder = LightweightMic.boundRecorder {
+      startLightMic(recorder)
     } else {
       startManager()
     }

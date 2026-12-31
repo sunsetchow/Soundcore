@@ -24,9 +24,10 @@ private final class MicDecoder {
 
 @MainActor
 final class LightweightMic: NSObject {
-  private let target: UUID
+  private let target: BoundRecorder
   private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-  private let link = OpenBeanKit.Link()
+  private var link: OpenBeanKit.Link?
+  private var manualSearch = false
   private let bridge = AudioBridge()
   private var session: D3200Session?
   private var stream: RealtimeStream?
@@ -51,24 +52,18 @@ final class LightweightMic: NSObject {
       .appendingPathComponent("AnkerRecorder")
   }
 
-  static var boundID: UUID? {
+  static var boundRecorder: BoundRecorder? {
     guard let data = try? Data(contentsOf: dataFolder.appendingPathComponent("bound_device.json")),
           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           root["bound"] as? Bool == true, let device = root["device"] as? [String: Any],
-          let id = device["id"] as? String else { return nil }
-    return UUID(uuidString: id)
+          let value = device["id"] as? String, let id = UUID(uuidString: value) else { return nil }
+    return BoundRecorder(id: id, address: device["macAddress"] as? String)
   }
 
-  init(target: UUID, restore: @escaping () -> Void) {
+  init(target: BoundRecorder, restore: @escaping () -> Void) {
     self.target = target
     self.restore = restore
     super.init()
-    link.sync {
-      link.logHandler = { _ in }
-      link.onDisconnect = { [weak self] in
-        Task { @MainActor in self?.reconnect() }
-      }
-    }
     reconnect()
   }
 
@@ -95,6 +90,9 @@ final class LightweightMic: NSObject {
     _ = add("仅收音，不在 Mac 保存或转写")
     _ = add("仅清理收音期间新建的临时录音")
     menu.addItem(.separator())
+    let retry = add("搜索并重新连接", #selector(reconnectNow), enabled: !busy && !manualSearch)
+    retry.keyEquivalent = "r"
+    retry.toolTip = "立即查找已绑定的录音豆，跳过自动重连等待"
     _ = add("返回完整版 · 录音与转写", #selector(returnToManager), enabled: !busy && !live)
     _ = add("退出 Soundcore Manager", #selector(quit))
     item.menu = menu
@@ -114,42 +112,106 @@ final class LightweightMic: NSObject {
     restore()
   }
 
-  func stop() {
+  @objc private func reconnectNow() {
+    guard !stopped, !busy, !manualSearch else { return }
+    if let id = liveID {
+      let serial = take
+      let prompt = NSAlert()
+      prompt.messageText = "收音中，重新连接录音豆？"
+      prompt.informativeText = "麦克风输出会短暂中断。录音豆将继续录音，本次录音不会自动清理。"
+      prompt.addButton(withTitle: "重新连接")
+      prompt.addButton(withTitle: "取消")
+      guard prompt.runModal() == .alertFirstButtonReturn, liveID == id,
+            serial == take, !busy, !stopped else { return }
+    }
+    reconnect(manual: true)
+  }
+
+  private func tearDownLink() {
     generation += 1
     connectTask?.cancel()
-    stopped = true
-    link.sync { link.onDisconnect = nil; link.onEvent = nil }
+    connectTask = nil
+    if let link {
+      link.sync { link.onDisconnect = nil; link.onEvent = nil }
+      link.dropConnection()
+    }
     endAudio()
     session = nil
-    link.disconnect()
+    link = nil
+    battery = nil
+  }
+
+  func stop() {
+    stopped = true
+    tearDownLink()
     NSStatusBar.system.removeStatusItem(item)
   }
 
+  // Like BeanMic, try an existing system connection, a cached peripheral
+  // and an active scan. Manual retries skip the cached-only attempt.
+  private func findRecorder(on link: OpenBeanKit.Link, scanFirst: Bool) async throws -> CBPeripheral {
+    if let connected = link.retrieveConnected().first(where: { $0.identifier == target.id }) {
+      return connected
+    }
+    if !scanFirst, let cached = link.retrieve(target.id) { return cached }
+    note = "正在搜索已绑定的录音豆…"
+    render()
+    let found = await link.scan(seconds: 6, all: true)
+    try Task.checkCancellation()
+    let matches = found.filter {
+      target.matches(id: $0.peripheral.identifier, address: $0.mac, serviceMatch: $0.serviceMatch)
+    }
+    if let exact = matches.first(where: { $0.peripheral.identifier == target.id }) {
+      return exact.peripheral
+    }
+    if let sameRecorder = matches.first { return sameRecorder.peripheral }
+    // A recorder may stop advertising while macOS is connecting to it.
+    if let connected = link.retrieveConnected().first(where: { $0.identifier == target.id }) {
+      return connected
+    }
+    throw LinkError.missing("已绑定的录音豆，请将它取出充电盒")
+  }
+
   private var stopped = false
-  private func reconnect() {
+  private func reconnect(manual: Bool = false) {
     guard !stopped else { return }
-    generation += 1
+    tearDownLink()
     let token = generation
-    connectTask?.cancel()
-    endAudio()
-    session = nil
+    manualSearch = manual
     busy = false
     stopping = false
     armed = false
+    inventoryKnown = false
     knownIDs.removeAll()
-    link.sync { link.onEvent = nil }
-    link.dropConnection()
-    note = "正在连接已绑定的录音豆…"
+    note = manual ? "正在搜索已绑定的录音豆…" : "正在连接已绑定的录音豆…"
     render()
     connectTask = Task { [weak self] in
       guard let self else { return }
       var delay: UInt64 = 2
+      var scanFirst = manual
       while token == generation && !Task.isCancelled {
+        // A separate central per attempt isolates old timeouts and late
+        // disconnect callbacks from a replacement connection.
+        let link = OpenBeanKit.Link()
+        self.link = link
+        link.sync {
+          link.logHandler = { _ in }
+          link.onDisconnect = { [weak self, weak link] in
+            Task { @MainActor in
+              guard let self, let link, self.generation == token, self.link === link,
+                    self.session != nil else { return }
+              self.reconnect()
+            }
+          }
+        }
         do {
           try await link.waitPoweredOn()
           try Task.checkCancellation()
-          guard let device = link.retrieve(target) else { throw LinkError.disconnected }
-          try await link.connect(device, timeout: 10, scanAssist: true)
+          let device = try await findRecorder(on: link, scanFirst: scanFirst)
+          try Task.checkCancellation()
+          note = "正在连接录音豆…"
+          render()
+          try await link.connect(device, timeout: scanFirst ? 15 : 6, scanAssist: true)
           try Task.checkCancellation()
           _ = await link.waitForWriteLimit(timeout: 2)
           try Task.checkCancellation()
@@ -170,10 +232,12 @@ final class LightweightMic: NSObject {
           armed = inventoryKnown && info.recordingStatus == 0
           let activeID = info.recording == true ? inventory?.first?.id : nil
           if info.recording == true && activeID == nil { throw LinkError.missing("当前录音编号") }
+          guard link.sync({ link.isConnected }) else { throw LinkError.disconnected }
           session = s
+          manualSearch = false
           battery = info.micBattery
           link.sync {
-            self.link.onEvent = { [weak self] packet in
+            link.onEvent = { [weak self] packet in
               guard let event = DeviceEvent(packet: packet) else { return }
               let paused = packet.type == 0x18 && packet.id == 0x82 && packet.payload.first == 2
               Task { @MainActor in
@@ -190,8 +254,18 @@ final class LightweightMic: NSObject {
           return
         } catch {
           guard token == generation && !Task.isCancelled else { return }
+          link.sync { link.onDisconnect = nil; link.onEvent = nil }
           link.dropConnection()
-          note = "等待录音豆 · 自动重连中"
+          self.link = nil
+          manualSearch = false
+          scanFirst.toggle()
+          let reason: String
+          switch error {
+          case LinkError.bluetooth(let message): reason = message
+          case LinkError.missing(let message) where message.hasPrefix("已绑定"): reason = "未找到录音豆，请将它取出充电盒"
+          default: reason = "连接失败"
+          }
+          note = "\(reason) · \(delay) 秒后重试"
           render()
           try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
           delay = min(delay * 2, 15)
@@ -309,7 +383,7 @@ final class LightweightMic: NSObject {
           self.render()
           continue
         }
-        let sample = self.link.sync { dec.lastSample }
+        let sample = s.link.sync { dec.lastSample }
         if self.stream == nil || self.now - (sample ?? self.started) > 6 {
           self.reconnect()
           return
@@ -339,7 +413,7 @@ final class LightweightMic: NSObject {
     let serial = take
     let elapsed = now - started
     let canClean = cleanupID == id && cleanup && bridge.isRunning &&
-      link.sync { decoder?.lastSample != nil }
+      s.link.sync { decoder?.lastSample != nil }
     stopping = true
     busy = true
     note = "正在结束收音…"

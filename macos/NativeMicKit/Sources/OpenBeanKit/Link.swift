@@ -150,6 +150,7 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
         return q.sync {
             central.stopScan()
+            defer { found.removeAll() }
             return found.values.filter { all || $0.serviceMatch || $0.name.lowercased().contains("soundcore") }
                 .sorted { $0.rssi > $1.rssi }
         }
@@ -406,11 +407,12 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     /// 等写入上限超过 20 字节（MTU 协商完），最多等 `timeout` 秒；返回最后看到的上限
     public func waitForWriteLimit(timeout: Double = 3) async -> Int? {
         let deadline = Date().addingTimeInterval(timeout)
-        while true {
+        while !Task.isCancelled {
             let n = writeLimit
             if n == nil || n! > 20 || Date() >= deadline { return n }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
+        return nil
     }
 
     /// 放掉这条连接，不回调 `onDisconnect`（连接还没建立好、握手没成功时用：调用方自己的重试会重新连，
@@ -418,6 +420,15 @@ public final class Link: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     public func dropConnection() {
         q.sync {
             established = false
+            // Local adaptation: cancel an in-flight search or pending power
+            // wait immediately when the user replaces this connection.
+            if central.isScanning { central.stopScan() }
+            assistScanning = false
+            found.removeAll()
+            let waiting = poweredOn
+            poweredOn = nil
+            waiting?.resume(throwing: CancellationError())
+            finishConnect(.failure(CancellationError()))
             if let p = peripheral { central.cancelPeripheralConnection(p) }
         }
     }

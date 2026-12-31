@@ -5,5 +5,8 @@ let package = Package(
     name: "NativeMicKit",
     platforms: [.macOS(.v12)],
     products: [.library(name: "OpenBeanKit", targets: ["OpenBeanKit"])],
-    targets: [.target(name: "OpenBeanKit")]
+    targets: [
+        .target(name: "OpenBeanKit"),
+        .testTarget(name: "OpenBeanKitTests", dependencies: ["OpenBeanKit"])
+    ]
 )

@@ -16,6 +16,7 @@ import '../crypto/device_crypto.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
 import '../protocol/models.dart';
+import '../state/export_catalog.dart';
 
 /// SoftAP credentials + endpoint returned by the device after 1A05.
 class WifiEndpoint {
@@ -927,9 +928,13 @@ class WifiExportService {
   }
 
   Future<String?> _transferOne(OfflineFileEntry file, Directory outDir) async {
-    final baseName = '${file.fileId}';
-    final path = p.join(outDir.path, '$baseName.opus');
-    final spool = await TransferSpool.open(path, keepExisting: true);
+    final localId = await ExportCatalog.downloadId(outDir, file.fileId);
+    final path = p.join(outDir.path, '$localId.opus');
+    // A replacement recording must not resume a different version's slices.
+    final spoolPath = localId == file.fileId
+        ? path
+        : '$path.${file.frameCount}';
+    final spool = await TransferSpool.open(spoolPath, keepExisting: true);
     _spool = spool;
     _sliceBytes = spool.count * OfflineFileEntry.payloadBytesPerFrame;
     _expectedSize = file.payloadBytes;
@@ -1048,7 +1053,7 @@ class WifiExportService {
 
       await saveRecordingHighlights(
         path,
-        file.fileId,
+        localId,
         finalized.highlightOffsetsMs,
       );
 

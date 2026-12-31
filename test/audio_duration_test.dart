@@ -41,6 +41,15 @@ void main() {
     );
   });
 
+  test('a partial packet cannot count as a full frame for sync', () async {
+    final file = File('${directory.path}/1.opus');
+    await file.writeAsBytes(Uint8List(159));
+    expect(
+      await AudioDuration.read(file.path, requireWholeFrames: true),
+      isNull,
+    );
+  });
+
   test('reads duration from the final Ogg granule', () async {
     final raw = Uint8List(OggOpus.frameSize * 50);
     for (var i = 0; i < raw.length; i += OggOpus.frameSize) {

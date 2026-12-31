@@ -263,13 +263,18 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
     }
   }
 
-  Future<void> _deleteSelected(BuildContext context) async {
-    if (_selected.isEmpty || _busy) return;
+  Future<void> _deleteLocal(BuildContext context, {String? path}) async {
+    final paths = path == null ? _selected.toList() : [path];
+    if (paths.isEmpty || _busy) return;
+    final controller = context.read<RecorderController>();
+    final target = path == null
+        ? '所选的 ${paths.length} 个本地录音'
+        : '「${controller.recordingView(RecordingReference(path: path)).title}」';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('删除所选录音？'),
-        content: Text('将永久删除所选的 ${_selected.length} 个本地录音，此操作无法撤销。'),
+        title: Text(path == null ? '删除所选录音？' : '删除本地录音？'),
+        content: Text('将永久删除${target}及其本地转写和标记。录音豆上的文件不受影响。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -285,9 +290,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
     if (confirmed != true || !context.mounted) return;
 
     setState(() => _deleting = true);
-    final result = await context.read<RecorderController>().deleteLocalExports(
-      _selected,
-    );
+    final result = await controller.deleteLocalExports(paths);
     if (!context.mounted) return;
     setState(() {
       _deleting = false;
@@ -345,7 +348,7 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                 : () => _saveSelected(context),
             onDelete: _selected.isEmpty || _busy
                 ? null
-                : () => _deleteSelected(context),
+                : () => _deleteLocal(context),
             deleting: _deleting,
           ),
         Expanded(
@@ -381,6 +384,9 @@ class _LocalExportsTabState extends State<_LocalExportsTab> {
                         path: path,
                         selecting: _selecting,
                         selected: _selected.contains(path),
+                        onDelete: _busy || !selectable(path)
+                            ? null
+                            : () => _deleteLocal(context, path: path),
                         onSelected: _busy || !selectable(path)
                             ? null
                             : () => setState(() {
@@ -710,21 +716,17 @@ class _DeviceFilesTab extends StatelessWidget {
                     itemBuilder: (context, i) {
                       final f = c.files[i];
                       final selected = c.selectedFileIds.contains(f.fileId);
-                      final hasLocal = c.localPathFor(f.fileId) != null;
+                      final hasLocal = c.matchingLocalPath(f) != null;
                       final downloading = c.activeBleDownloadFileId == f.fileId;
                       final locked = c
-                          .recordingView(
-                            RecordingReference(
-                              fileId: f.fileId,
-                              path: c.localPathFor(f.fileId),
-                            ),
-                          )
+                          .recordingView(RecordingReference(fileId: f.fileId))
                           .audioLocked;
                       return _DeviceFileTile(
                         file: f,
                         selecting: c.selecting,
                         selected: selected,
                         hasLocal: hasLocal,
+                        differentVersion: c.hasDifferentLocalVersion(f),
                         downloading: downloading,
                         onTap: c.selecting
                             ? (!canSelect || locked
@@ -732,10 +734,7 @@ class _DeviceFilesTab extends StatelessWidget {
                                   : () => c.toggleFileSelected(f.fileId))
                             : () => RecordingNavigation.open(
                                 context,
-                                RecordingReference(
-                                  fileId: f.fileId,
-                                  path: c.localPathFor(f.fileId),
-                                ),
+                                RecordingReference(fileId: f.fileId),
                               ),
                         onLongPress: !canSelect || locked
                             ? null
@@ -772,6 +771,7 @@ class _LocalExportCard extends StatelessWidget {
     required this.path,
     this.selecting = false,
     this.selected = false,
+    this.onDelete,
     this.onSelected,
     this.onLongPress,
   });
@@ -779,6 +779,7 @@ class _LocalExportCard extends StatelessWidget {
   final String path;
   final bool selecting;
   final bool selected;
+  final VoidCallback? onDelete;
   final VoidCallback? onSelected;
   final VoidCallback? onLongPress;
 
@@ -876,13 +877,11 @@ class _LocalExportCard extends StatelessWidget {
                 ),
               ),
               if (!selecting)
-                const Padding(
-                  padding: EdgeInsets.only(top: 3, left: 8),
-                  child: Icon(
-                    Icons.chevron_right_rounded,
-                    color: AppColors.textMuted,
-                    size: 20,
-                  ),
+                IconButton(
+                  tooltip: '删除本地录音',
+                  onPressed: recording.processing ? null : onDelete,
+                  color: AppColors.coral,
+                  icon: const Icon(Icons.delete_outline_rounded),
                 ),
             ],
           ),
@@ -1531,6 +1530,7 @@ class _DeviceFileTile extends StatelessWidget {
     required this.selecting,
     required this.selected,
     required this.hasLocal,
+    required this.differentVersion,
     required this.downloading,
     this.onTap,
     this.onLongPress,
@@ -1542,6 +1542,7 @@ class _DeviceFileTile extends StatelessWidget {
   final bool selecting;
   final bool selected;
   final bool hasLocal;
+  final bool differentVersion;
   final bool downloading;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
@@ -1600,7 +1601,12 @@ class _DeviceFileTile extends StatelessWidget {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      '${file.sizeLabel}${hasLocal ? ' · 已下载' : ''}',
+                      '${FilesBody.formatDuration(Duration(milliseconds: file.durationMs))} · ${file.sizeLabel}'
+                      '${hasLocal
+                          ? ' · 已下载'
+                          : differentVersion
+                          ? ' · 版本不同，下载后保留两份'
+                          : ''}',
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppColors.textSecondary,

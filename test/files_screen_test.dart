@@ -45,6 +45,31 @@ void main() {
     await tester.pump();
   }
 
+  testWidgets(
+    'local delete confirms just the selected copy and supports cancel',
+    (tester) async {
+      const a = '/tmp/1783917051_A.wav';
+      const b = '/tmp/1783917052_B.wav';
+      final c = _RenameTrackingController()..exportedPaths = [a, b];
+      addTearDown(c.dispose);
+      await pumpFiles(tester, c);
+      final buttons = iconButton('删除本地录音');
+      expect(buttons, findsNWidgets(2));
+      await tester.tap(buttons.first);
+      await tester.pumpAndSettle();
+      expect(find.text('删除本地录音？'), findsOneWidget);
+      expect(find.textContaining('「A」'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(c.localDeletes, isEmpty);
+      await tester.tap(buttons.last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      expect(c.localDeletes, [b]);
+    },
+  );
+
   testWidgets('compact rows open a detail page without expanding the library', (
     tester,
   ) async {
@@ -501,6 +526,15 @@ class _RenameTrackingController extends RecorderController {
   _RenameTrackingController() : super(loadPersistedState: false);
 
   final renamedCalls = <(String, String)>[];
+  final localDeletes = <String>[];
+
+  @override
+  Future<({int deleted, List<String> failed})> deleteLocalExports(
+    Iterable<String> paths,
+  ) async {
+    localDeletes.addAll(paths);
+    return (deleted: paths.length, failed: <String>[]);
+  }
 
   @override
   Future<String> renameLocalExport(String path, String label) async {

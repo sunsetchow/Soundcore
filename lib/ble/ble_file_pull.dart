@@ -10,6 +10,7 @@ import '../crypto/device_crypto.dart';
 import '../protocol/commands.dart';
 import '../protocol/frame.dart';
 import '../protocol/models.dart';
+import '../state/export_catalog.dart';
 import 'transfer_spool.dart';
 
 class BleFilePullCancelled implements Exception {
@@ -63,8 +64,13 @@ class BleFilePull {
     _cancelCompleter = Completer<void>();
 
     final dir = await _exportDir();
-    final path = p.join(dir.path, '${file.fileId}.opus');
-    final spool = await TransferSpool.open(path, keepExisting: true);
+    final localId = await ExportCatalog.downloadId(dir, file.fileId);
+    final path = p.join(dir.path, '$localId.opus');
+    // A replacement recording must not resume a different version's slices.
+    final spoolPath = localId == file.fileId
+        ? path
+        : '$path.${file.frameCount}';
+    final spool = await TransferSpool.open(spoolPath, keepExisting: true);
     final fileIdStr = '${file.fileId}';
 
     onTransferActiveChanged?.call(true);
@@ -180,7 +186,7 @@ class BleFilePull {
 
       await saveRecordingHighlights(
         path,
-        file.fileId,
+        localId,
         finalized.highlightOffsetsMs,
       );
       _log(

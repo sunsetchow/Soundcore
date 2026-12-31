@@ -1,8 +1,38 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+
 import '../protocol/models.dart';
 
-/// Pure ordering/deduplication helpers for device and local recording lists.
+/// Match device recordings with independently addressable local copies.
 class ExportCatalog {
   ExportCatalog._();
+
+  // Device IDs are unsigned 32-bit timestamps. Keep the low bits intact
+  // and use the upper bits for local copies, never for a wire request.
+  static int deviceId(int localId) => localId & 0xffffffff;
+  static int version(int localId) => localId >>> 32;
+
+  /// A duplicate gets its own audio, highlights, transcript and playback ID.
+  /// Renaming preserves that ID, so copies survive a library rescan.
+  static Future<int> downloadId(Directory folder, int id) async {
+    final used = <int>{};
+    await for (final entity in folder.list(followLinks: false)) {
+      final name = p.basename(entity.path);
+      if (!isSupportedExportPath(name) &&
+          !name.endsWith('.ogg') &&
+          !name.endsWith('.highlights.json') &&
+          !name.endsWith('.clip.json'))
+        continue;
+      final localId = fileIdFromPath(name);
+      if (localId != null) used.add(localId);
+    }
+    var candidate = id;
+    while (used.contains(candidate)) {
+      candidate += 1 << 32;
+    }
+    return candidate;
+  }
 
   static final RegExp _supportedName = RegExp(
     r'^\d+(?:_[^/\\]+)?\.(?:wav|opus(?:\.bin)?)$',
@@ -69,7 +99,11 @@ class ExportCatalog {
       if (current == null || _prefer(path, current)) byId[id] = path;
     }
 
-    final ids = byId.keys.toList()..sort((a, b) => b.compareTo(a));
+    final ids = byId.keys.toList()
+      ..sort((a, b) {
+        final order = deviceId(b).compareTo(deviceId(a));
+        return order == 0 ? b.compareTo(a) : order;
+      });
     final fallback = withoutId.toList()..sort((a, b) => b.compareTo(a));
     return [...ids.map((id) => byId[id]!), ...fallback];
   }

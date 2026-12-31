@@ -60,11 +60,21 @@ void main() {
     await directory.delete(recursive: true);
   });
 
+  Uint8List wav(int frames) {
+    final bytes = Uint8List(44 + frames * 1920);
+    bytes.setAll(0, 'RIFF'.codeUnits);
+    bytes.setAll(8, 'WAVE'.codeUnits);
+    ByteData.sublistView(bytes)
+      ..setUint32(28, 96000, Endian.little)
+      ..setUint32(40, bytes.length - 44, Endian.little);
+    return bytes;
+  }
+
   Future<Directory> tombstone101() async {
     final exports = await Directory(
       '${directory.path}/AnkerRecorder/exports',
     ).create(recursive: true);
-    await File('${exports.path}/101.wav').writeAsBytes(List.filled(200, 0));
+    await File('${exports.path}/101.wav').writeAsBytes(wav(1));
     await controller.listFiles();
     ble.filePage([101]);
     await _until(() => controller.localPathFor(101) != null);
@@ -81,7 +91,7 @@ void main() {
     final exports = await Directory(
       '${directory.path}/AnkerRecorder/exports',
     ).create(recursive: true);
-    await File('${exports.path}/101.wav').writeAsBytes(List.filled(200, 0));
+    await File('${exports.path}/101.wav').writeAsBytes(wav(1));
     await controller.listFiles();
     ble.filePage([103, 102, 101]);
     await _until(() => ble.downloads.isNotEmpty);
@@ -146,6 +156,105 @@ void main() {
       await manual;
       await _until(() => ble.downloads.length == 2);
       expect(ble.downloads, [102, 103]);
+    },
+  );
+
+  test(
+    'longer renamed audio stays independent of a manual device download',
+    () async {
+      controller.autoRealtime = false;
+      final exports = await Directory(
+        '${directory.path}/AnkerRecorder/exports',
+      ).create(recursive: true);
+      final old = await File(
+        '${exports.path}/101_meeting.wav',
+      ).writeAsBytes(wav(5));
+      final raw = await File(
+        '${exports.path}/101.opus',
+      ).writeAsBytes(Uint8List(800));
+      await controller.refreshLocalFiles();
+      controller.rememberTranscript(old.path, 'Original transcript');
+      await controller.listFiles();
+      ble.filePage([101]);
+      await _until(() => controller.files.isNotEmpty);
+      final device = controller.files.single;
+      expect(controller.hasDifferentLocalVersion(device), isTrue);
+      expect(controller.localPathFor(101), isNull);
+      expect(controller.unexportedFiles.single, device);
+      controller.selectOnly(101);
+      expect(controller.selectedUnexportedFiles.single, device);
+      const ref = RecordingReference(fileId: 101);
+      expect(controller.recordingView(ref).path, isNull);
+      expect(controller.recordingView(ref).text, isEmpty);
+      final work = controller.downloadFileOverBle(device);
+      await _until(() => ble.downloads.contains(101));
+      ble.finish();
+      await work;
+      expect(await old.readAsBytes(), wav(5));
+      expect(await raw.length(), 800);
+      final downloaded = controller.localPathFor(101)!;
+      expect(downloaded, isNot(old.path));
+      expect(controller.exportedPaths, hasLength(2));
+      expect(controller.recordingView(ref).path, downloaded);
+      expect(controller.transcriptForPath(downloaded), isNull);
+      expect(controller.transcriptForPath(old.path), 'Original transcript');
+      expect(controller.unexportedFiles, isEmpty);
+      final renamed = await controller.renameLocalExport(downloaded, 'Device');
+      await controller.refreshLocalFiles();
+      expect(controller.localPathFor(101), renamed);
+      await controller.downloadFileOverBle(device);
+      expect(ble.downloads, [101]);
+      await controller.deleteLocalExports([renamed]);
+      expect(await old.exists(), isTrue);
+      expect(await raw.exists(), isTrue);
+      expect(controller.unexportedFiles.single, device);
+    },
+  );
+
+  test(
+    'a one-frame difference under five percent is eligible for Wi-Fi',
+    () async {
+      controller.autoRealtime = false;
+      final exports = await Directory(
+        '${directory.path}/AnkerRecorder/exports',
+      ).create(recursive: true);
+      await File('${exports.path}/101.wav').writeAsBytes(wav(99));
+      await controller.refreshLocalFiles();
+      await controller.listFiles();
+      ble.filePage([101], listSize: 2000);
+      await _until(() => controller.files.isNotEmpty);
+      expect(controller.unexportedFiles, hasLength(1));
+      expect(await controller.beginWifiExport(), isNotNull);
+      expect(ble.wifiConfigRequests, 1);
+      await controller.cancelWifiExport();
+    },
+  );
+
+  test(
+    'automatic sync preserves a longer same-name WAV and does not loop',
+    () async {
+      final exports = await Directory(
+        '${directory.path}/AnkerRecorder/exports',
+      ).create(recursive: true);
+      final old = await File('${exports.path}/101.wav').writeAsBytes(wav(4));
+      final marks = await File(
+        '${exports.path}/101.highlights.json',
+      ).writeAsString('[20]');
+      await controller.listFiles();
+      ble.filePage([101]);
+      await _until(() => ble.downloads.isNotEmpty);
+      ble.finish();
+      await _until(() => !controller.autoTransferActive);
+      expect(controller.exportedPaths, hasLength(2));
+      expect(await old.readAsBytes(), wav(4));
+      expect(await marks.readAsString(), '[20]');
+      final copy = controller.localPathFor(101)!;
+      expect(copy, isNot(old.path));
+      await controller.listFiles();
+      ble.filePage([101]);
+      await Future<void>.delayed(const Duration(milliseconds: 550));
+      expect(ble.downloads, [101]);
+      expect(controller.localPathFor(101), copy);
     },
   );
 

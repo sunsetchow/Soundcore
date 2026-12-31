@@ -503,6 +503,13 @@ void main() {
             size: size,
             scale: scale,
           );
+          // On macOS the microphone section can push speech settings
+          // beyond the lazily built portion of a narrow, large-text list.
+          await tester.scrollUntilVisible(
+            find.byKey(const ValueKey('settings-stt-group')),
+            300,
+            scrollable: find.byType(Scrollable).first,
+          );
           expect(find.text('交流'), findsOneWidget);
           c.setSpeechProvider(SttProvider.moss);
           await tester.pumpAndSettle();
@@ -567,6 +574,11 @@ void main() {
         expect(tester.takeException(), isNull);
         c.setSpeechProvider(SttProvider.apple);
         await pump(tester, c, const SettingsScreen(), size: size, scale: scale);
+        await tester.scrollUntilVisible(
+          find.byKey(const ValueKey('settings-stt-group')),
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
         expect(find.text('原文语言'), findsOneWidget);
         await tester.ensureVisible(
           find.byKey(const ValueKey('prepare-apple-languages')),

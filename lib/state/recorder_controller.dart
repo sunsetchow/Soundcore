@@ -577,13 +577,23 @@ class RecorderController extends ChangeNotifier {
   }
 
   RecordingViewData recordingView(RecordingReference ref) {
-    final session = _sessionForReference(ref);
+    // Device-only navigation must not open the old local audio or transcript.
+    // Explicit paths (the local tab) continue to address their own copy.
+    final deviceId = ref.fileId;
+    final device = ref.path == null && ref.sessionId == null && deviceId != null &&
+            !_isRecordingAudioLocked(deviceId, null)
+        ? files.where((f) => f.fileId == deviceId).firstOrNull
+        : null;
+    final matched = device == null ? null : matchingLocalPath(device);
+    if (matched != null) return recordingView(RecordingReference(path: matched));
+    final conflict = device != null && hasDifferentLocalVersion(device);
+    final session = conflict ? null : _sessionForReference(ref);
     final id =
         session?.fileId ??
         ref.fileId ??
         (ref.path == null ? null : fileIdFromPath(ref.path!));
-    var path = id == null ? null : localPathsByFileId[id];
-    if (path == null && id != null) {
+    var path = conflict || id == null ? null : localPathsByFileId[id];
+    if (!conflict && path == null && id != null) {
       for (final candidate in exportedPaths) {
         if (fileIdFromPath(candidate) == id) {
           path = candidate;
@@ -592,10 +602,10 @@ class RecorderController extends ChangeNotifier {
       }
     }
     path ??= session?.path ?? ref.path;
-    final key = _recordingKey(fileId: id, path: path);
+    final key = conflict ? 'device:$id' : _recordingKey(fileId: id, path: path);
     final metadata = _transcriptMetadata[key];
     final stored = path == null
-        ? (id == null ? null : transcriptForFileId(id))
+        ? (conflict || id == null ? null : transcriptForFileId(id))
         : transcriptForPath(path);
     final current = session != null && session.id == _currentSessionId;
     final readingLive = current && (session.active || session.finalizing);
@@ -654,9 +664,11 @@ class RecorderController extends ChangeNotifier {
   }
 
   String _recordingDateTitle(int id) {
-    final date = DateTime.fromMillisecondsSinceEpoch(id * 1000);
+    final date = DateTime.fromMillisecondsSinceEpoch(ExportCatalog.deviceId(id) * 1000);
+    final version = ExportCatalog.version(id);
+    final suffix = version == 0 ? '' : ' · 设备版 $version';
     String pad(int value) => value.toString().padLeft(2, '0');
-    return '${date.year}/${pad(date.month)}/${pad(date.day)} ${pad(date.hour)}:${pad(date.minute)}';
+    return '${date.year}/${pad(date.month)}/${pad(date.day)} ${pad(date.hour)}:${pad(date.minute)}:${pad(date.second)}$suffix';
   }
 
   bool _isRecordingAudioLocked(int? id, String? path) {
@@ -2565,9 +2577,11 @@ class RecorderController extends ChangeNotifier {
   final Map<String, Future<String>> _wavConversions = {};
   bool _catalogConversionRunning = false;
   final Map<String, Duration> _localDurations = {};
+  final Map<String, Duration?> _syncDurations = {};
+  final Map<int, List<String>> _deviceCopies = {};
   final Set<String> _durationLoads = {};
 
-  /// fileId → local path after Wi‑Fi export.
+  /// Local recording ID to path. A device ID can have multiple local copies.
   final Map<int, String> localPathsByFileId = {};
 
   /// Device file currently being downloaded on demand over BLE.
@@ -2701,10 +2715,10 @@ class RecorderController extends ChangeNotifier {
       files.where((f) => selectedFileIds.contains(f.fileId)).toList();
 
   List<OfflineFileEntry> get unexportedFiles =>
-      files.where((f) => localPathFor(f.fileId) == null).toList();
+      files.where((f) => matchingLocalPath(f) == null).toList();
 
   List<OfflineFileEntry> get selectedUnexportedFiles =>
-      selectedFiles.where((f) => localPathFor(f.fileId) == null).toList();
+      selectedFiles.where((f) => matchingLocalPath(f) == null).toList();
 
   Future<void> startScan() async {
     _boundReconnectTimer?.cancel();
@@ -4006,6 +4020,7 @@ class RecorderController extends ChangeNotifier {
     });
     unawaited(() async {
       try {
+        if (!autoRealtime && _micTake == null) unawaited(refreshLocalFiles());
         if (!_loadingFileListPages) await listFiles();
         if (!identical(_fileRefreshDone, done)) return;
         if (!connected || errorMessage != null) {
@@ -4123,6 +4138,7 @@ class RecorderController extends ChangeNotifier {
     if (!connected) return;
     if (isExporting || needsWifiJoin) return;
     if (phase == AppPhase.busy || phase == AppPhase.connecting) return;
+    if (!autoRealtime) unawaited(refreshLocalFiles());
     await listFiles();
   }
 
@@ -4156,13 +4172,17 @@ class RecorderController extends ChangeNotifier {
     try {
       await _deletionsLoaded;
       await _loadLocalExports(notify: false);
-      final completeIds = await _completeLocalExportIds(files);
+      final completeIds = {
+        for (final file in files)
+          if (matchingLocalPath(file) != null) file.fileId,
+      };
+      final deletedDeviceIds = locallyDeletedFileIds.map(ExportCatalog.deviceId).toSet();
       // Locally deleted recordings are intentionally absent locally; never
       // auto-transfer them back. Manual downloads still work and clear the
       // tombstone when the file registers again.
       final missing = ExportCatalog.unexportedNewestFirst(files, {
         ...completeIds,
-        ...locallyDeletedFileIds,
+        ...deletedDeviceIds,
       });
       if (_shouldYieldAutoTransfer) return;
       if (missing.isEmpty) {
@@ -4189,7 +4209,7 @@ class RecorderController extends ChangeNotifier {
         String progressMessage([String progress = '']) {
           final eligibleIds = files
               .map((file) => file.fileId)
-              .where((id) => !locallyDeletedFileIds.contains(id))
+              .where((id) => !deletedDeviceIds.contains(id))
               .toSet();
           final completed = eligibleIds.intersection(completeIds).length;
           return '自动传输 $completed/${eligibleIds.length}$progress · ${file.title}';
@@ -4217,6 +4237,7 @@ class RecorderController extends ChangeNotifier {
             },
           );
           final path = await _convertExportToWav(rawPath, register: false);
+          await _measureExports([path]);
           _registerExportedPaths([path]);
           completeIds.add(file.fileId);
           exported++;
@@ -4342,6 +4363,7 @@ class RecorderController extends ChangeNotifier {
         },
       );
       final path = await _convertExportToWav(rawPath, register: false);
+      await _measureExports([path]);
       _registerExportedPaths([path]);
       statusMessage = '已下载 ${file.title}';
     } on BleFilePullCancelled {
@@ -4369,28 +4391,51 @@ class RecorderController extends ChangeNotifier {
     }
   }
 
+  Iterable<String> _copiesFor(int deviceId) =>
+      _deviceCopies[deviceId] ??
+      (localPathsByFileId[deviceId] == null ? const [] : [localPathsByFileId[deviceId]!]);
+
+  bool hasDifferentLocalVersion(OfflineFileEntry file) =>
+      _copiesFor(file.fileId).isNotEmpty && matchingLocalPath(file) == null;
+
+  /// The list's size is in 20 ms units. Raw Opus has 160 bytes per
+  /// frame; WAV duration comes from its byte rate and actual data length.
+  /// A longer local recording is just as different as a shorter one.
+  String? matchingLocalPath(OfflineFileEntry file) {
+    for (final path in _copiesFor(file.fileId)) {
+      // Live recordings have no stable duration until the stream closes.
+      if (!_syncDurations.containsKey(path)) return path;
+      final actual = _syncDurations[path];
+      if (actual == null || actual <= Duration.zero) continue;
+      if (file.frameCount == 0 || actual == Duration(milliseconds: file.durationMs)) {
+        return path;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _measureExports(Iterable<String> paths) async {
+    for (final path in paths.toSet()) {
+      final duration = await AudioDuration.read(path, requireWholeFrames: true);
+      if (_disposed) return;
+      _syncDurations[path] = duration;
+      if (duration == null) {
+        _localDurations.remove(path);
+      } else {
+        _localDurations[path] = duration;
+      }
+    }
+  }
+
   Future<Set<int>> _completeLocalExportIds(
     Iterable<OfflineFileEntry> deviceFiles,
   ) async {
-    final complete = <int>{};
-    for (final file in deviceFiles) {
-      final path = localPathsByFileId[file.fileId];
-      if (path == null) continue;
-      try {
-        final local = File(path);
-        if (!await local.exists()) continue;
-        if (await local.length() <= 0) continue;
-        // The list size is not a byte count, and local exports are WAV or
-        // raw Opus, so compare audio duration rather than file size.
-        final expectedMs = file.durationMs;
-        final duration = expectedMs > 0 ? await AudioDuration.read(path) : null;
-        if (duration == null ||
-            duration.inMilliseconds >= (expectedMs * 0.95).floor()) {
-          complete.add(file.fileId);
-        }
-      } catch (_) {}
-    }
-    return complete;
+    final targets = deviceFiles.toList();
+    await _measureExports(targets.expand((file) => _copiesFor(file.fileId)));
+    return {
+      for (final file in targets)
+        if (matchingLocalPath(file) != null) file.fileId,
+    };
   }
 
   Future<Directory> _localExportDirectory() async {
@@ -4410,7 +4455,7 @@ class RecorderController extends ChangeNotifier {
         if (notify) notifyListeners();
         return;
       }
-      final paths = <String>[];
+      final paths = <String>{};
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
         final name = p.basename(entity.path);
@@ -4418,7 +4463,12 @@ class RecorderController extends ChangeNotifier {
           paths.add(entity.path);
         }
       }
-      _registerExportedPaths([...exportedPaths, ...paths]);
+      await _measureExports(ExportCatalog.newestPathsFirst(paths));
+      if (_disposed) return;
+      // A removed or replaced audio file must not mask the device version.
+      exportedPaths.removeWhere((path) =>
+          p.dirname(path) == dir.path && !paths.contains(path) && !File(path).existsSync());
+      _registerExportedPaths(paths);
       final wavIds = paths
           .where((path) => path.endsWith('.wav'))
           .map(ExportCatalog.fileIdFromPath)
@@ -4441,7 +4491,7 @@ class RecorderController extends ChangeNotifier {
       for (final path in paths.where((path) => path.endsWith('.opus'))) {
         final id = ExportCatalog.fileIdFromPath(path);
         if (id == null || !wavIds.contains(id)) {
-          await _convertExportToWav(path);
+          if (_syncDurations[path] != null) await _convertExportToWav(path);
         }
       }
     } finally {
@@ -4665,6 +4715,9 @@ class RecorderController extends ChangeNotifier {
     for (final session in _recordingSessions.values) {
       if (session.path == path) session.path = targetPath;
     }
+    if (_syncDurations.containsKey(path)) {
+      _syncDurations[targetPath] = _syncDurations.remove(path);
+    }
     final cachedDuration = _localDurations.remove(path);
     if (cachedDuration != null) _localDurations[targetPath] = cachedDuration;
     final renamedPaths = exportedPaths
@@ -4697,11 +4750,16 @@ class RecorderController extends ChangeNotifier {
       ...paths,
     ]);
     localPathsByFileId.clear();
+    _deviceCopies.clear();
     for (final path in exportedPaths) {
       final id = ExportCatalog.fileIdFromPath(path);
-      if (id != null) localPathsByFileId[id] = path;
+      if (id == null) continue;
+      localPathsByFileId[id] = path;
+      _deviceCopies.putIfAbsent(ExportCatalog.deviceId(id), () => []).add(path);
     }
-    _localDurations.removeWhere((path, _) => !exportedPaths.contains(path));
+    final present = exportedPaths.toSet();
+    _localDurations.removeWhere((path, _) => !present.contains(path));
+    _syncDurations.removeWhere((path, _) => !present.contains(path));
   }
 
   Duration? localDurationForPath(String path) {
@@ -4738,6 +4796,7 @@ class RecorderController extends ChangeNotifier {
     try {
       final wavPath = await conversion;
       if (register) {
+        await _measureExports([wavPath]);
         _registerExportedPaths([wavPath]);
         if (errorMessage == '无法准备播放，录音已保留，请重试') {
           errorMessage = null;
@@ -5208,6 +5267,7 @@ class RecorderController extends ChangeNotifier {
           ),
         );
       }
+      await _measureExports(paths);
       _registerExportedPaths(paths);
       _pendingExportTargets = [];
       phase = connected ? AppPhase.ready : AppPhase.idle;
@@ -5238,7 +5298,10 @@ class RecorderController extends ChangeNotifier {
 
   // ── Playback (local exported files only) ──────────────────────────────
 
-  String? localPathFor(int fileId) => localPathsByFileId[fileId];
+  String? localPathFor(int fileId) {
+    final file = files.where((entry) => entry.fileId == fileId).firstOrNull;
+    return file == null ? localPathsByFileId[fileId] : matchingLocalPath(file);
+  }
 
   int? fileIdFromPath(String path) => _fileIdFromPath(path);
 

@@ -439,7 +439,7 @@ class OfflineFileEntry {
   String get title {
     final d = fileIdAsDate;
     if (d != null) {
-      return '${d.year}-${_p(d.month)}-${_p(d.day)} ${_p(d.hour)}:${_p(d.minute)}';
+      return '${d.year}-${_p(d.month)}-${_p(d.day)} ${_p(d.hour)}:${_p(d.minute)}:${_p(d.second)}';
     }
     return '文件 $fileId';
   }

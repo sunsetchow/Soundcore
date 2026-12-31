@@ -8,7 +8,10 @@ import 'ogg_opus.dart';
 class AudioDuration {
   AudioDuration._();
 
-  static Future<Duration?> read(String path) async {
+  static Future<Duration?> read(
+    String path, {
+    bool requireWholeFrames = false,
+  }) async {
     try {
       final file = File(path);
       if (!await file.exists()) return null;
@@ -29,6 +32,8 @@ class AudioDuration {
           return _oggDuration(Uint8List.fromList(await input.read(tailLength)));
         }
         if (path.endsWith('.opus') || path.endsWith('.opus.bin')) {
+          if (requireWholeFrames && length % OggOpus.frameSize != 0)
+            return null;
           final frames = (length + OggOpus.frameSize - 1) ~/ OggOpus.frameSize;
           return Duration(milliseconds: frames * 20);
         }
